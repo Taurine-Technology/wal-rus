@@ -55,7 +55,7 @@ default would still catch a missed block by its page LSN.
 |---|---|
 | OpenPGP (`WALG_PGP_*`) | hard error at startup, never silently plaintext; re-encrypt to libsodium when migrating (see DESIGN.md for rationale) |
 | wal-receive slot (`WALG_SLOTNAME`) | unset/empty runs slotless (no slot created or used); wal-g instead defaults to a `walg` slot. Slotless avoids pinning primary WAL when the archiver lags or dies (server recycles WAL, archive may gap) at the cost of slot retention; set `WALG_SLOTNAME` explicitly to opt into a slot |
-| Backends | `file://`, `s3://`, `gs://` only; no azure / oss / swift / sh |
+| Backends | `file://`, `s3://`, `gs://`, `azure://` only; no oss / swift / sh. Azure authenticates with a SAS only |
 | statsd (`WALG_STATSD_*`) | not implemented |
 | catchup-push / -fetch / -send / -receive / -list | not implemented |
 | Windows | non-goal |
@@ -218,10 +218,23 @@ Without `GOOGLE_APPLICATION_CREDENTIALS`, tokens come from the GCE/GKE
 metadata server (the VM's attached service account). `GCE_METADATA_HOST` is
 not read.
 
+### Azure storage
+
+`WALG_AZ_PREFIX=azure://container/prefix` with `AZURE_STORAGE_ACCOUNT` and
+`AZURE_STORAGE_SAS_TOKEN`. A container SAS needs read, add, create, write,
+delete and list. `AZURE_ENDPOINT_SUFFIX` selects a sovereign cloud.
+`WALG_AZ_ENDPOINT` (walrus only) replaces the account URL, for Azurite
+(`http://127.0.0.1:10000/devstoreaccount1`) or a private endpoint; the account
+name is then optional. Not implemented: `AZURE_STORAGE_ACCESS_KEY` (rejected
+at startup rather than ignored), `AZURE_ENVIRONMENT_NAME`, managed identity,
+`WALG_AZURE_BUFFER_SIZE`, `WALG_AZURE_MAX_BUFFERS` and server-side copy (`copy`
+streams through the client). Bodies over 32 MiB upload as 8 MiB blocks with up
+to eight in flight, as S3 parts do.
+
 ### Storage backends not implemented
 
-Azure, Alicloud OSS, Swift, and SSH backends are absent (see the
-divergence table), so all their env vars (`WALG_AZ_PREFIX` / `AZURE_*`,
+Alicloud OSS, Swift, and SSH backends are absent (see the
+divergence table), so all their env vars (
 `WALG_OSS_PREFIX` / `OSS_*`, `WALG_SWIFT_PREFIX` / `OS_*`,
 `WALG_SSH_PREFIX` / `SSH_*`), the `WALE_FILE_PREFIX` file alias, and
 failover storages (`WALG_FAILOVER_STORAGES*`) are unsupported.

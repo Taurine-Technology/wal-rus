@@ -236,6 +236,7 @@ pub enum Cmd {
     },
     /// Copy backups (and optionally their WAL window) to a destination prefix.
     /// `--to` accepts `file:///path`, `s3://bucket/prefix`, `gs://bucket/prefix`,
+    /// `azure://container/prefix`,
     /// or a bare path (treated as fs)
     Copy {
         /// Copy a single backup (name or LATEST)
@@ -304,7 +305,7 @@ pub enum StOp {
         op: StCheckOp,
     },
     /// Copy objects between storages. `--from`/`--to` are walrus storage URIs
-    /// (`s3://`, `gs://`, `file://`, bare path); `--from` empty = configured
+    /// (`s3://`, `gs://`, `azure://`, `file://`, bare path); `--from` empty = configured
     /// storage. Diverges from wal-g's config-file form
     Copy {
         /// Source storage URI (empty = configured storage)

@@ -292,7 +292,7 @@ async fn listing_table(storage: &DynStorage, prefix: &str, recursive: bool) -> R
 
 /// `st copy`: stream every object under `prefix` from one storage to another.
 /// Unlike wal-g (config-file endpoints, multistorage) `from`/`to` are walrus
-/// storage URIs (`s3://`, `gs://`, `file://`, bare path); empty `from` is the
+/// storage URIs (`s3://`, `gs://`, `azure://`, `file://`, bare path); empty `from` is the
 /// configured storage. `decrypt_source`/`encrypt_target` re-pipe bytes through
 /// the configured crypter; size_hint drops whenever bytes are transformed
 pub async fn copy(

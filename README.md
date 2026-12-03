@@ -6,6 +6,7 @@ no-overcommit hosts (streaming I/O, no full-segment buffering).
 - `file://`
 - `s3://`
 - `gs://`
+- `azure://` (Azure Blob Storage, SAS auth)
 
 ## Compression
 
@@ -29,7 +30,7 @@ need:
 | Feature | Enables |
 |---|---|
 | `cli` | `walrus` binary, `daemon` / `daemon-client`, log init |
-| `s3`, `gcs` | storage backends (`file://` is always available) |
+| `s3`, `gcs`, `azure` | storage backends (`file://` is always available) |
 | `zstd`, `lz4`, `brotli`, `lzma`, `gzip` | compression codecs |
 | `libsodium` | `WALG_LIBSODIUM_KEY` encryption |
 | `replication` | streaming replication protocol, `wal-receive` |

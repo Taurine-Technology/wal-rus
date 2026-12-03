@@ -1,9 +1,12 @@
-//! In-process HTTP/1.1 server mocking S3 / GCS REST for storage backend
+//! In-process HTTP/1.1 server mocking S3 / GCS / Azure REST for storage backend
 //! tests. Signature/auth headers are accepted blindly so signing code runs
 //! without the mock validating it
 
 // Some helpers only serve one backend's tests
-#![cfg_attr(not(all(feature = "s3", feature = "gcs")), allow(dead_code))]
+#![cfg_attr(
+    not(all(feature = "s3", feature = "gcs", feature = "azure")),
+    allow(dead_code)
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
