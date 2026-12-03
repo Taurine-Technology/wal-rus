@@ -1,4 +1,4 @@
-//! Config loading from env, mirroring wal-g WALG_/AWS_/GOOGLE_ vars
+//! Config loading from env, mirroring wal-g WALG_/AWS_/GOOGLE_/AZURE_ vars
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,6 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::compression;
 use crate::crypto::{self, DynCrypter};
 use crate::retry::RetryPolicy;
+#[cfg(feature = "azure")]
+use crate::storage::azure;
 #[cfg(feature = "gcs")]
 use crate::storage::gcs;
 #[cfg(feature = "s3")]
@@ -75,11 +77,13 @@ pub enum StorageSettings {
     S3(s3::S3Config),
     #[cfg(feature = "gcs")]
     Gcs(gcs::GcsConfig),
+    #[cfg(feature = "azure")]
+    Azure(azure::AzureConfig),
 }
 
 /// Error for a storage scheme whose backend feature is compiled out. Keeps a
 /// configured-but-unavailable backend from falling through to another one
-#[cfg(not(all(feature = "s3", feature = "gcs")))]
+#[cfg(not(all(feature = "s3", feature = "gcs", feature = "azure")))]
 fn backend_not_built(what: &str, feature: &str) -> anyhow::Error {
     anyhow!("{what} requires walrus built with the `{feature}` feature")
 }
@@ -223,7 +227,7 @@ impl Settings {
     }
 
     /// Construct a storage handle for a destination URI like `file:///tmp/x`,
-    /// `s3://bucket/prefix`, `gs://bucket/prefix`. Inherits credentials &
+    /// `s3://bucket/prefix`, `gs://bucket/prefix`, `azure://container/prefix`. Inherits credentials &
     /// retry policy from the current Settings; lets `copy` target a different
     /// prefix or bucket without reconfiguring the global env
     pub fn build_dst_storage(&self, vars: &Vars, uri: &str) -> Result<DynStorage> {
@@ -231,7 +235,10 @@ impl Settings {
         Self::build_storage_for(&dst, self.retry)
     }
 
-    #[cfg_attr(not(any(feature = "s3", feature = "gcs")), allow(unused_variables))]
+    #[cfg_attr(
+        not(any(feature = "s3", feature = "gcs", feature = "azure")),
+        allow(unused_variables)
+    )]
     fn build_storage_for(s: &StorageSettings, policy: RetryPolicy) -> Result<DynStorage> {
         match s {
             StorageSettings::Fs { path } => {
@@ -251,6 +258,12 @@ impl Settings {
                     .context("init gcs storage")?;
                 Ok(Arc::new(s) as Arc<dyn Storage>)
             }
+            #[cfg(feature = "azure")]
+            StorageSettings::Azure(c) => {
+                let s = azure::AzureStorage::with_retry_policy(c.clone(), policy)
+                    .context("init azure storage")?;
+                Ok(Arc::new(s) as Arc<dyn Storage>)
+            }
         }
     }
 }
@@ -258,7 +271,10 @@ impl Settings {
 /// Build `StorageSettings` from a destination URI, inheriting credentials
 /// from the source settings. Cross-scheme is allowed; cross-bucket within
 /// the same scheme is allowed too. Bare paths (`/tmp/foo`) are treated as fs
-#[cfg_attr(not(any(feature = "s3", feature = "gcs")), allow(unused_variables))]
+#[cfg_attr(
+    not(any(feature = "s3", feature = "gcs", feature = "azure")),
+    allow(unused_variables)
+)]
 fn storage_from_uri(vars: &Vars, uri: &str, src: &StorageSettings) -> Result<StorageSettings> {
     if let Some(rest) = uri.strip_prefix("file://") {
         return Ok(StorageSettings::Fs {
@@ -310,6 +326,24 @@ fn storage_from_uri(vars: &Vars, uri: &str, src: &StorageSettings) -> Result<Sto
             return Err(backend_not_built(uri, "gcs"));
         }
     }
+    if let Some(rest) = uri.strip_prefix("azure://") {
+        #[cfg(feature = "azure")]
+        {
+            let (container, prefix) = split_bucket_prefix(rest);
+            let azure_src = match src {
+                StorageSettings::Azure(c) => Some(c),
+                _ => None,
+            };
+            return Ok(StorageSettings::Azure(azure_config(
+                vars, container, prefix, azure_src,
+            )?));
+        }
+        #[cfg(not(feature = "azure"))]
+        {
+            let _ = rest;
+            return Err(backend_not_built(uri, "azure"));
+        }
+    }
     // bare path falls back to fs
     Ok(StorageSettings::Fs {
         path: uri.to_string(),
@@ -325,7 +359,7 @@ fn gcs_endpoint(vars: &Vars) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-#[cfg(any(feature = "s3", feature = "gcs"))]
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 fn split_bucket_prefix(rest: &str) -> (String, String) {
     match rest.split_once('/') {
         Some((b, p)) => (b.to_string(), p.trim_end_matches('/').to_string()),
@@ -420,6 +454,48 @@ fn s3_credentials(vars: &Vars, src: Option<&s3::S3Config>) -> Result<s3::Credent
     }
 }
 
+/// Resolve an `AzureConfig`. `src` (an existing Azure source for `copy`) keeps
+/// its account and SAS; otherwise read AZURE_STORAGE_ACCOUNT,
+/// AZURE_STORAGE_SAS_TOKEN, AZURE_ENDPOINT_SUFFIX and WALG_AZ_ENDPOINT. Only SAS
+/// auth is implemented, so an account key alone is a hard error rather than a
+/// confusing auth failure
+#[cfg(feature = "azure")]
+fn azure_config(
+    vars: &Vars,
+    container: String,
+    prefix: String,
+    src: Option<&azure::AzureConfig>,
+) -> Result<azure::AzureConfig> {
+    if let Some(c) = src {
+        return Ok(azure::AzureConfig {
+            container,
+            prefix,
+            ..c.clone()
+        });
+    }
+    let non_empty = |key: &str| vars.get(key).filter(|v| !v.trim().is_empty());
+    let sas_token = match non_empty("AZURE_STORAGE_SAS_TOKEN") {
+        Some(t) => t,
+        None if non_empty("AZURE_STORAGE_ACCESS_KEY").is_some() => {
+            bail!("AZURE_STORAGE_ACCESS_KEY is not supported: set AZURE_STORAGE_SAS_TOKEN")
+        }
+        None => bail!("AZURE_STORAGE_SAS_TOKEN not set"),
+    };
+    let endpoint = non_empty("WALG_AZ_ENDPOINT");
+    let account = non_empty("AZURE_STORAGE_ACCOUNT").unwrap_or_default();
+    if account.is_empty() && endpoint.is_none() {
+        bail!("AZURE_STORAGE_ACCOUNT not set");
+    }
+    Ok(azure::AzureConfig {
+        account,
+        container,
+        prefix,
+        sas_token,
+        endpoint,
+        endpoint_suffix: non_empty("AZURE_ENDPOINT_SUFFIX"),
+    })
+}
+
 impl DeltaSettings {
     pub fn resolve(vars: &Vars) -> Result<Self> {
         let max_steps = vars.int("WALG_DELTA_MAX_STEPS", 0)?.max(0) as u32;
@@ -477,10 +553,26 @@ fn detect_storage(vars: &Vars) -> Result<StorageSettings> {
             }));
         }
     }
-    bail!("no storage configured: set WALG_FILE_PREFIX, WALG_S3_PREFIX, or WALG_GS_PREFIX")
+    if let Some(az_prefix) = vars.get("WALG_AZ_PREFIX") {
+        #[cfg(not(feature = "azure"))]
+        {
+            let _ = az_prefix;
+            return Err(backend_not_built("WALG_AZ_PREFIX", "azure"));
+        }
+        #[cfg(feature = "azure")]
+        {
+            let (container, prefix) = parse_uri_prefix(&az_prefix, "azure://")?;
+            return Ok(StorageSettings::Azure(azure_config(
+                vars, container, prefix, None,
+            )?));
+        }
+    }
+    bail!(
+        "no storage configured: set WALG_FILE_PREFIX, WALG_S3_PREFIX, WALG_GS_PREFIX, or WALG_AZ_PREFIX"
+    )
 }
 
-#[cfg(any(feature = "s3", feature = "gcs"))]
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 fn parse_uri_prefix(uri: &str, scheme: &str) -> Result<(String, String)> {
     let rest = uri
         .strip_prefix(scheme)
@@ -612,7 +704,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     #[test]
     fn parses_s3_uri() {
         let (b, p) = parse_uri_prefix("s3://my-bucket/some/prefix", "s3://").unwrap();
@@ -624,13 +716,13 @@ mod tests {
         assert_eq!(p, "");
     }
 
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     #[test]
     fn rejects_wrong_scheme() {
         assert!(parse_uri_prefix("gs://x/y", "s3://").is_err());
     }
 
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     #[test]
     fn parse_uri_prefix_trims_trailing_slash_and_rejects_empty_bucket() {
         let (b, p) = parse_uri_prefix("s3://bucket/some/prefix/", "s3://").unwrap();
@@ -736,7 +828,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     #[test]
     fn split_bucket_prefix_variants() {
         assert_eq!(
@@ -765,6 +857,68 @@ mod tests {
             StorageSettings::Fs { path } => assert_eq!(path, "/var/backups"),
             #[allow(unreachable_patterns)]
             other => panic!("expected Fs, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "azure")]
+    #[test]
+    fn az_prefix_selects_azure_and_requires_a_sas() {
+        let base = [
+            ("WALG_FILE_PREFIX", None),
+            ("WALG_S3_PREFIX", None),
+            ("WALG_GS_PREFIX", None),
+            ("WALG_AZ_PREFIX", Some("azure://ctr/walg/123/")),
+            ("AZURE_STORAGE_ACCOUNT", Some("acct")),
+            ("AZURE_STORAGE_SAS_TOKEN", Some("sv=x&sig=y")),
+            ("AZURE_STORAGE_ACCESS_KEY", None),
+            ("WALG_AZ_ENDPOINT", None),
+            ("AZURE_ENDPOINT_SUFFIX", None),
+        ];
+        {
+            let _g = EnvGuard::new(&base);
+            let s = detect_storage(&Vars::default()).unwrap();
+            let StorageSettings::Azure(c) = &s else {
+                panic!("expected Azure, got {s:?}");
+            };
+            assert_eq!((c.account.as_str(), c.container.as_str()), ("acct", "ctr"));
+            assert_eq!(c.prefix, "walg/123");
+            assert!(
+                !format!("{s:?}").contains("sig=y"),
+                "settings Debug leaks the SAS"
+            );
+            // copy to another container keeps the source's account and SAS
+            match storage_from_uri(&Vars::default(), "azure://other/p", &s).unwrap() {
+                StorageSettings::Azure(d) => {
+                    assert_eq!((d.container.as_str(), d.prefix.as_str()), ("other", "p"));
+                    assert_eq!(d.sas_token, "sv=x&sig=y");
+                }
+                other => panic!("expected Azure, got {other:?}"),
+            }
+        }
+        {
+            let mut vars = base.to_vec();
+            vars[5] = ("AZURE_STORAGE_SAS_TOKEN", None);
+            vars[6] = ("AZURE_STORAGE_ACCESS_KEY", Some("key"));
+            let _g = EnvGuard::new(&vars);
+            let err = detect_storage(&Vars::default()).err().unwrap().to_string();
+            assert!(
+                err.contains("AZURE_STORAGE_ACCESS_KEY is not supported"),
+                "{err}"
+            );
+        }
+        {
+            // an emulator endpoint stands in for the account name
+            let mut vars = base.to_vec();
+            vars[4] = ("AZURE_STORAGE_ACCOUNT", None);
+            vars[7] = (
+                "WALG_AZ_ENDPOINT",
+                Some("http://127.0.0.1:10000/devstoreaccount1"),
+            );
+            let _g = EnvGuard::new(&vars);
+            assert!(matches!(
+                detect_storage(&Vars::default()).unwrap(),
+                StorageSettings::Azure(_)
+            ));
         }
     }
 

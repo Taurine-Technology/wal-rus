@@ -110,7 +110,7 @@ members = ["walparser"]
 exclude = ["bench/tools"]
 
 [features]
-default = ["cli", "s3", "gcs", "zstd", "lz4", "brotli", "lzma", "gzip", "libsodium", "backup"]
+default = ["cli", "s3", "gcs", "azure", "zstd", "lz4", "brotli", "lzma", "gzip", "libsodium", "backup"]
 
 # `walrus` binary: clap, log init, daemon mode
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:libc", "tokio/rt-multi-thread", "tokio/net", "tokio/signal"]
@@ -118,6 +118,7 @@ cli = ["dep:clap", "dep:tracing-subscriber", "dep:libc", "tokio/rt-multi-thread"
 # Storage backends. fs is always available
 s3 = ["dep:reqwest", "dep:quick-xml", "dep:url", "dep:hex", "dep:percent-encoding"]
 gcs = ["dep:reqwest", "dep:percent-encoding", "dep:base64", "dep:rustls-pki-types"]
+azure = ["dep:reqwest", "dep:quick-xml", "dep:percent-encoding", "dep:base64"]
 
 # Compression codecs. Method names always parse; using a compiled-out codec
 # is a runtime error

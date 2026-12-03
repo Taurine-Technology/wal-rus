@@ -11,6 +11,8 @@ use futures::Stream;
 use thiserror::Error;
 use tokio::io::AsyncRead;
 
+#[cfg(feature = "azure")]
+pub mod azure;
 pub mod check;
 #[cfg(feature = "s3")]
 pub mod creds;
@@ -19,7 +21,7 @@ pub mod fs;
 pub mod gcs;
 #[cfg(feature = "s3")]
 pub mod s3;
-#[cfg(all(test, any(feature = "s3", feature = "gcs")))]
+#[cfg(all(test, any(feature = "s3", feature = "gcs", feature = "azure")))]
 pub(crate) mod test_http;
 pub mod tools;
 
@@ -108,7 +110,7 @@ pub(crate) fn is_transient_status(status: u16) -> bool {
     matches!(status, 408 | 425 | 429 | 500..=599)
 }
 
-#[cfg(any(feature = "s3", feature = "gcs"))]
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 impl From<reqwest::Error> for StorageError {
     fn from(e: reqwest::Error) -> Self {
         if let Some(st) = e.status() {
@@ -194,13 +196,13 @@ pub trait Storage: Send + Sync {
 pub type DynStorage = Arc<dyn Storage>;
 
 /// Buffer small uploads so failed requests can be retried
-#[cfg(any(feature = "s3", feature = "gcs"))]
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 pub(crate) enum UploadBody {
     Buffered(Bytes),
     Stream(AsyncReader),
 }
 
-#[cfg(any(feature = "s3", feature = "gcs"))]
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 impl UploadBody {
     /// Read one byte past `limit` to distinguish bodies at limit from larger ones
     pub(crate) async fn read(
@@ -226,7 +228,7 @@ impl UploadBody {
 /// Join a storage `prefix` to an object `key`, collapsing the slash between
 /// them. Empty prefix returns the key unchanged. Shared by object backends so
 /// their `full_key` mappings stay identical
-#[cfg(any(feature = "s3", feature = "gcs"))]
+#[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
 pub(crate) fn join_prefix_key(prefix: &str, key: &str) -> String {
     if prefix.is_empty() {
         key.to_string()
@@ -246,7 +248,7 @@ mod tests {
 
     /// Serve `chunks` with `gap` between them, so the body takes far longer
     /// than any single read waits for
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     async fn drip_server(chunks: usize, chunk: usize, gap: std::time::Duration) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -275,7 +277,7 @@ mod tests {
     /// slow-but-progressing body, where a total deadline would abort it purely
     /// for being large. A 400 MiB part against a 60s total deadline needs a
     /// sustained 7 MiB/s or reqwest kills it as "error decoding response body"
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     #[tokio::test]
     async fn read_timeout_survives_a_slow_body_but_not_a_stall() {
         let gap = std::time::Duration::from_millis(40);
@@ -341,7 +343,7 @@ mod tests {
         assert!(!StorageError::Unimplemented("x").is_transient());
     }
 
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     #[tokio::test]
     async fn upload_body_buffers_within_limit_and_streams_overflow() {
         use test_http::{read_all, reader};
@@ -362,7 +364,7 @@ mod tests {
         assert_eq!(read_all(r).await, b"abcdef");
     }
 
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     #[test]
     fn join_prefix_key_collapses_separators() {
         assert_eq!(join_prefix_key("", "wal_005/x"), "wal_005/x");
@@ -371,7 +373,7 @@ mod tests {
         assert_eq!(join_prefix_key("a/b/", "c"), "a/b/c");
     }
 
-    #[cfg(any(feature = "s3", feature = "gcs"))]
+    #[cfg(any(feature = "s3", feature = "gcs", feature = "azure"))]
     #[tokio::test]
     async fn reqwest_connect_error_maps_to_transport() {
         // 127.0.0.1:1 is closed → connection refused, no HTTP status, so the
