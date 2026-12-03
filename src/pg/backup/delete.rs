@@ -664,13 +664,17 @@ where
     Ok(())
 }
 
+/// Stops at the first failed delete and returns it, as wal-g's DeleteObjects
+/// does, so a retention job that cannot delete (a credential without delete
+/// permission, an immutability policy) exits non-zero instead of growing the
+/// repository unnoticed. The next run re-plans the remaining objects.
 async fn execute_delete(storage: &DynStorage, keys: &[String]) -> Result<()> {
-    for k in keys {
-        if let Err(e) = storage.delete(k).await {
-            tracing::warn!(target = "delete", "delete {k}: {e:#}");
-        } else {
-            tracing::info!(target = "delete", "deleted {k}");
-        }
+    for (done, k) in keys.iter().enumerate() {
+        storage
+            .delete(k)
+            .await
+            .with_context(|| format!("delete {k} ({done} of {} deleted)", keys.len()))?;
+        tracing::info!(target = "delete", "deleted {k}");
     }
     Ok(())
 }
@@ -1096,6 +1100,91 @@ mod tests {
         let s: DynStorage =
             std::sync::Arc::new(crate::storage::fs::FsStorage::new(dir.path()).unwrap());
         (dir, s)
+    }
+
+    /// FsStorage that refuses deletes of keys containing `deny`, like a SAS
+    /// without delete permission
+    struct DenyDelete {
+        inner: DynStorage,
+        deny: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::Storage for DenyDelete {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        async fn put(
+            &self,
+            key: &str,
+            body: crate::storage::AsyncReader,
+            hint: Option<u64>,
+        ) -> crate::storage::Result<()> {
+            self.inner.put(key, body, hint).await
+        }
+        async fn get(&self, key: &str) -> crate::storage::Result<crate::storage::AsyncReader> {
+            self.inner.get(key).await
+        }
+        async fn exists(&self, key: &str) -> crate::storage::Result<bool> {
+            self.inner.exists(key).await
+        }
+        async fn list(&self, prefix: &str) -> crate::storage::Result<crate::storage::ObjectStream> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> crate::storage::Result<()> {
+            if key.contains(self.deny) {
+                return Err(crate::storage::StorageError::Auth(
+                    "AuthorizationPermissionMismatch".into(),
+                ));
+            }
+            self.inner.delete(key).await
+        }
+    }
+
+    async fn store_with(keys: &[&str], deny: &'static str) -> (tempfile::TempDir, DynStorage) {
+        let (dir, inner) = empty_store();
+        for k in keys {
+            let body: crate::storage::AsyncReader = Box::pin(std::io::Cursor::new(b"x".to_vec()));
+            inner.put(k, body, Some(1)).await.unwrap();
+        }
+        (dir, std::sync::Arc::new(DenyDelete { inner, deny }))
+    }
+
+    #[tokio::test]
+    async fn execute_delete_removes_every_key() {
+        let keys = [
+            "wal_005/000000010000000000000001.zst",
+            "wal_005/000000010000000000000002.zst",
+        ];
+        let (_d, storage) = store_with(&keys, "never").await;
+        let owned: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        execute_delete(&storage, &owned).await.unwrap();
+        for k in keys {
+            assert!(!storage.exists(k).await.unwrap(), "{k} survived");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_delete_fails_on_the_first_refused_delete() {
+        let keys = [
+            "wal_005/000000010000000000000001.zst",
+            "wal_005/000000010000000000000002.zst",
+            "wal_005/000000010000000000000003.zst",
+        ];
+        let (_d, storage) = store_with(&keys, "0002.zst").await;
+        let owned: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        let err = execute_delete(&storage, &owned).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("delete wal_005/000000010000000000000002.zst (1 of 3 deleted)"),
+            "{msg}"
+        );
+        assert!(msg.contains("AuthorizationPermissionMismatch"), "{msg}");
+        assert!(!storage.exists(keys[0]).await.unwrap());
+        assert!(
+            storage.exists(keys[2]).await.unwrap(),
+            "kept going after a refused delete"
+        );
     }
 
     #[tokio::test]
